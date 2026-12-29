@@ -1,0 +1,12 @@
+<!doctype html>
+<html lang="en">
+<head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Aster Forge</title><link rel="stylesheet" href="/style.css"><script defer src="/app.js"></script></head>
+<body>
+<aside><div class="brand"><div class="mark">A<span>✦</span></div><div><strong>Aster Forge</strong><small>Private intelligence</small></div></div>
+<nav aria-label="Workspace"><button data-page="overview" class="active">Overview</button><button data-page="models">Models</button><button data-page="knowledge">Knowledge &amp; skills</button><button data-page="data">Teaching &amp; datasets</button><button data-page="training">GPU training</button><button data-page="lab">Model lab</button><button data-page="export">Export</button></nav>
+<div class="aside-foot"><span class="dot"></span> Local workspace</div></aside>
+<main><header><div><small class="eyebrow">WORKSPACE</small><h1 id="heading">Overview</h1></div><div class="header-actions"><select id="profiles" aria-label="Select private AI"></select><button id="new" class="primary">+ New AI</button></div></header>
+<div id="notice" role="status" aria-live="polite"></div><section id="content"></section>
+<footer>Data stays on this device unless you explicitly export it or send it to a connected service.</footer></main>
+<dialog id="create"><form id="create-form"><h2>Create your private AI</h2><label>Name<input id="new-name" required maxlength="80" placeholder="e.g. Vesper Retail"></label><label>Purpose<textarea id="new-purpose" placeholder="Describe the tasks it should specialize in"></textarea></label><div class="actions"><button type="button" id="cancel-create">Cancel</button><button class="primary" type="submit">Create AI</button></div></form></dialog>
+</body></html>
