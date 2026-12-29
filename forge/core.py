@@ -6,6 +6,8 @@ import uuid
 from pathlib import Path
 
 from .train import validate
+from .evolution import settings, snapshot
+from .vault import Vault
 
 MAX_TEXT = 30000
 
@@ -48,17 +50,24 @@ def normalize(profile):
     return p
 
 class Store:
-    def __init__(self, path):
+    def __init__(self, path, passphrase=None):
         self.path = Path(path)
         self.path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
         with self.connect() as db:
             db.execute("create table if not exists profiles (id text primary key, data text not null)")
+            db.execute("create table if not exists revisions (id text primary key, profile_id text not null, data text not null)")
+            db.execute("create table if not exists active_revision (profile_id text primary key, revision_id text not null)")
+            self.vault = Vault.initialize(db,passphrase)
         self.path.chmod(0o600)
     def connect(self):
         return sqlite3.connect(self.path, timeout=10)
+    def encode(self, data):
+        return self.vault.encode(data) if self.vault else json.dumps(data,ensure_ascii=False)
+    def decode(self, data):
+        return self.vault.decode(data) if self.vault else json.loads(data)
     def list(self):
         with self.connect() as db:
-            return [json.loads(r[0]) for r in db.execute("select data from profiles order by rowid")]
+            return [self.decode(r[0]) for r in db.execute("select data from profiles order by rowid")]
     def save(self, data, imported=False):
         p = normalize(data)
         pid = data.get("id")
@@ -69,22 +78,63 @@ class Store:
             p["jobs"] = []
             p["model_file"] = ""
         with self.connect() as db:
+            old=db.execute("select data from profiles where id=?",(p["id"],)).fetchone()
+            if old:
+                previous=self.decode(old[0])
+                if {k:v for k,v in previous.items() if k!="jobs"} != {k:v for k,v in p.items() if k!="jobs"}:
+                    db.execute("delete from active_revision where profile_id=?",(p["id"],))
             db.execute("insert into profiles values (?,?) on conflict(id) do update set data=excluded.data",
-                       (p["id"], json.dumps(p, ensure_ascii=False)))
+                       (p["id"], self.encode(p)))
         return p
     def get(self, pid):
         with self.connect() as db:
             row = db.execute("select data from profiles where id=?", (pid,)).fetchone()
         if not row: raise KeyError("Profile not found")
-        return json.loads(row[0])
+        return self.decode(row[0])
     def delete(self, pid):
         with self.connect() as db:
             db.execute("delete from profiles where id=?", (pid,))
+            db.execute("delete from revisions where profile_id=?", (pid,))
+            db.execute("delete from active_revision where profile_id=?", (pid,))
 
-def job(profile):
+    def revisions(self, pid):
+        self.get(pid)
+        with self.connect() as db:
+            rows=[self.decode(r[0]) for r in db.execute("select data from revisions where profile_id=? order by rowid desc",(pid,))]
+            active=db.execute("select revision_id from active_revision where profile_id=?",(pid,)).fetchone()
+        return {"active": active[0] if active else None, "versions":[{k:v for k,v in r.items() if k!="profile"} for r in rows]}
+
+    def create_revision(self,pid,label,note,report=None):
+        p=self.get(pid)
+        item=snapshot(p,label,note,report)
+        with self.connect() as db:
+            db.execute("insert into revisions values (?,?,?)",(item["id"],pid,self.encode(item)))
+        return {k:v for k,v in item.items() if k!="profile"}
+
+    def restore_revision(self,pid,rid,approved=False):
+        if approved is not True:
+            raise ValueError("Explicit restore/activation approval required")
+        with self.connect() as db:
+            db.execute("begin immediate")
+            row=db.execute("select data from revisions where id=? and profile_id=?",(rid,pid)).fetchone()
+            current=db.execute("select data from profiles where id=?",(pid,)).fetchone()
+            if not row or not current: raise ValueError("Version does not belong to this profile")
+            record=self.decode(row[0]); old=self.decode(current[0])
+            # Keep remote job history; versions only restore profile data.
+            restored={**record["profile"],"jobs":old["jobs"]}
+            # Save unsnapshotted current state before rollback so recovery is possible.
+            safety=snapshot(old,"Before restore","Automatic recovery snapshot")
+            db.execute("insert into revisions values (?,?,?)",(safety["id"],pid,self.encode(safety)))
+            db.execute("update profiles set data=? where id=?",(self.encode(restored),pid))
+            db.execute("insert into active_revision values (?,?) on conflict(profile_id) do update set revision_id=excluded.revision_id",(pid,rid))
+        return restored
+
+
+def job(profile, config=None):
     data = {"schema":1, "name":profile["name"], "checkpoint":profile["checkpoint"], "revision":profile["revision"],
             "train":[{"prompt":e["prompt"],"answer":e["answer"]} for e in profile["examples"] if e["split"]=="train"],
             "evaluation":[{"prompt":e["prompt"],"answer":e["answer"]} for e in profile["examples"] if e["split"]=="eval"]}
+    data["settings"]=settings(config)
     validate(data)
     return data
 

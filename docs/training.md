@@ -28,8 +28,8 @@ On the GPU host, review the saved job, then run:
 python -m forge.worker --directory private-jobs --run JOB_ID --approved
 ```
 
-Read the training log and candidate adapter/report in the job output directory. Queued/running/failed/candidate_ready status is queryable. No distributed queue, cancellation, resume or automatic artifact retrieval yet.
+Read the training log and candidate adapter/report in the job output directory. Queued/running/failed/candidate_ready status is queryable. The Evolution version exposes progress, report and candidate adapter ZIP retrieval. No distributed queue, cancellation or resume yet.
 
 ## Commercial considerations
 
-The customer owns their profile data, not automatically the original model copyright. Verify exact model licensing and dataset rights, record source/revision/attribution, provide required notices, and obtain explicit permission before sharing or training on private data. The local data store and exported ZIP are not separately encrypted. Local service validates Host/Origin and CSRF and binds to loopback. Production commercialization needs encryption, authentication, tenancy, signed artifacts, backups, quota controls, model evaluation gates and security review. No API keys are persisted in Forge profiles.
+The customer owns their profile data, not automatically the original model copyright. Verify exact model licensing and dataset rights, record source/revision/attribution, provide required notices, and obtain explicit permission before sharing or training on private data. Optional passphrase protection encrypts profile and revision payloads in a new local store; job metadata, model files and exported ZIPs are not separately encrypted. Local service validates Host/Origin and CSRF and binds to loopback. Production commercialization needs encryption, authentication, tenancy, signed artifacts, backups, quota controls, model evaluation gates and security review. No API keys are persisted in Forge profiles.

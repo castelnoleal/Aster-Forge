@@ -3,6 +3,13 @@ import argparse
 import json
 import pathlib
 import re
+import os
+import math
+
+if __package__:
+    from .evolution import settings, digest
+else:
+    from evolution import settings, digest
 
 
 def validate(job):
@@ -23,6 +30,7 @@ def validate(job):
             if max(len(row["prompt"]), len(row["answer"])) > 8000:
                 raise ValueError("Example exceeds size limit")
             seen.add(key)
+    settings(job.get("settings"))
     return job
 
 
@@ -32,25 +40,48 @@ def main():
     parser.add_argument("--output", type=pathlib.Path, required=True)
     parser.add_argument("--approved", action="store_true",
                         help="Confirm data rights, checkpoint license and GPU cost")
-    parser.add_argument("--max-steps", type=int, default=50)
-    parser.add_argument("--max-length", type=int, default=1024)
+    parser.add_argument("--max-steps", type=int, default=None)
+    parser.add_argument("--max-length", type=int, default=None)
     parser.add_argument("--validate-only", action="store_true")
+    parser.add_argument("--progress", type=pathlib.Path)
     args = parser.parse_args()
     job = validate(json.loads(args.job.read_text(encoding="utf8")))
     if args.validate_only:
         print("Job validated; no model downloaded or trained.")
         return
-    if not args.approved or not 1 <= args.max_steps <= 5000 or not 128 <= args.max_length <= 4096:
+    config=settings(job.get("settings"))
+    if args.max_steps is not None: config["max_steps"]=args.max_steps
+    if args.max_length is not None: config["max_length"]=args.max_length
+    config=settings(config)
+    args.max_steps=config["max_steps"]; args.max_length=config["max_length"]
+    if not args.approved:
         parser.error("Explicit approval and bounded training settings are required")
     if args.output.exists():
         parser.error("Choose a new output directory")
     import torch
     from datasets import Dataset
-    from transformers import AutoModelForCausalLM, AutoTokenizer, BitsAndBytesConfig, TrainingArguments, Trainer, DataCollatorForSeq2Seq
+    from transformers import AutoModelForCausalLM, AutoTokenizer, BitsAndBytesConfig, TrainingArguments, Trainer, DataCollatorForSeq2Seq, TrainerCallback
     from peft import LoraConfig, get_peft_model, prepare_model_for_kbit_training
     if not torch.cuda.is_available():
         raise RuntimeError("A compatible CUDA GPU is required")
     args.output.mkdir(parents=True)
+    def progress(phase, step=0, loss=None):
+        if not args.progress: return
+        value={"phase":phase,"step":step,"total_steps":args.max_steps,
+               "gpu_allocated_bytes":torch.cuda.memory_allocated(),
+               "gpu_reserved_bytes":torch.cuda.memory_reserved()}
+        if isinstance(loss,(int,float)) and math.isfinite(loss): value["loss"]=loss
+        temp=args.progress.with_suffix(".tmp")
+        temp.write_text(json.dumps(value))
+        os.replace(temp,args.progress)
+
+    class ProgressCallback(TrainerCallback):
+        def on_step_end(self,args,state,control,**kwargs):
+            progress("training",state.global_step)
+        def on_log(self,args,state,control,logs=None,**kwargs):
+            if logs and "loss" in logs: progress("training",state.global_step,logs["loss"])
+
+    progress("loading")
     source = job["checkpoint"]
     revision = job["revision"]
     bf16 = torch.cuda.is_bf16_supported()
@@ -66,7 +97,7 @@ def main():
              quantization_config=quant, device_map={"": 0}, trust_remote_code=False)
     model.config.use_cache = False
     model = prepare_model_for_kbit_training(model)
-    model = get_peft_model(model, LoraConfig(r=16, lora_alpha=32,
+    model = get_peft_model(model, LoraConfig(r=config["rank"], lora_alpha=config["rank"]*2,
          lora_dropout=0.05, target_modules="all-linear", task_type="CAUSAL_LM"))
 
     def encode(row):
@@ -81,20 +112,24 @@ def main():
     evaluation = Dataset.from_list([encode(r) for r in job["evaluation"]])
     trainer = Trainer(model=model, train_dataset=train, eval_dataset=evaluation,
         data_collator=DataCollatorForSeq2Seq(tokenizer, padding=True, label_pad_token_id=-100),
+        callbacks=[ProgressCallback()],
         args=TrainingArguments(output_dir=str(args.output / "checkpoints"),
             max_steps=args.max_steps, per_device_train_batch_size=1, per_device_eval_batch_size=1,
-            gradient_accumulation_steps=4, learning_rate=2e-4, logging_steps=5,
+            gradient_accumulation_steps=4, learning_rate=config["learning_rate"], logging_steps=5,
             save_steps=25, save_total_limit=2, report_to=[], fp16=not bf16, bf16=bf16,
             seed=42, remove_unused_columns=False))
+    progress("baseline")
     with model.disable_adapter():
         before = trainer.evaluate()
     trainer.train()
+    progress("evaluating",args.max_steps)
     after = trainer.evaluate()
     model.save_pretrained(str(args.output / "adapter"), safe_serialization=True)
     tokenizer.save_pretrained(str(args.output / "adapter"))
     report = {"checkpoint": source, "revision": revision, "before": before, "after": after,
-              "status": "candidate_only", "note": "Loss is not proof of quality. Review held-out responses and license before distribution."}
+              "status": "candidate_only", "settings": config, "job_sha256":digest(job), "note": "Loss is not proof of quality. Review held-out responses and license before distribution."}
     (args.output / "evaluation.json").write_text(json.dumps(report, indent=2))
+    progress("candidate_ready",args.max_steps)
     print(json.dumps(report, indent=2))
 
 if __name__ == "__main__":

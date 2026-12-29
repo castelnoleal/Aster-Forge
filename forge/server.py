@@ -1,5 +1,7 @@
 """Local, single-user Forge web service. No cloud deployment or automatic GPU work."""
 import argparse
+import getpass
+import time
 import io
 import json
 import re
@@ -21,7 +23,7 @@ class NoRedirect(urllib.request.HTTPRedirectHandler):
     def redirect_request(self, *args, **kwargs):
         raise ValueError("Redirect refused")
 
-def request_json(base, route, token="", data=None, local_only=False):
+def service_request(base, route, token="", data=None, local_only=False):
     parsed = urllib.parse.urlsplit(base)
     if parsed.username or parsed.password or parsed.query or parsed.fragment or parsed.path not in ("","/"):
         raise ValueError("Use a root service URL without credentials or a path")
@@ -31,6 +33,10 @@ def request_json(base, route, token="", data=None, local_only=False):
     headers = {"Content-Type":"application/json","Accept":"application/json"}
     if token: headers["Authorization"] = "Bearer " + token
     req = urllib.request.Request(base.rstrip("/") + route, None if data is None else json.dumps(data).encode(), headers)
+    return req
+
+def request_json(base, route, token="", data=None, local_only=False):
+    req=service_request(base,route,token,data,local_only)
     try:
         with urllib.request.build_opener(NoRedirect()).open(req, timeout=60) as response:
             raw = response.read(MAX_BODY+1)
@@ -39,9 +45,9 @@ def request_json(base, route, token="", data=None, local_only=False):
     except (urllib.error.URLError, TimeoutError):
         raise ValueError("Service request failed; check the endpoint, credentials and connectivity") from None
 
-def create_server(data_dir, models, port=8765):
+def create_server(data_dir, models, port=8765, passphrase=None):
     data_dir = Path(data_dir).resolve()
-    store = Store(data_dir / "forge.sqlite")
+    store = Store(data_dir / "forge.sqlite",passphrase)
     models = Path(models).resolve()
     models.mkdir(mode=0o700, parents=True, exist_ok=True)
     csrf = secrets.token_urlsafe(32)
@@ -78,7 +84,7 @@ def create_server(data_dir, models, port=8765):
                     file = WEB / ({"/":"index.html"}.get(route,route[1:]))
                     mime = {".html":"text/html; charset=utf-8",".js":"text/javascript; charset=utf-8",".css":"text/css; charset=utf-8"}[file.suffix]
                     return self.send(200,mime,file.read_bytes())
-                if route == "/api/session": return self.reply(200,{"csrf":csrf})
+                if route == "/api/session": return self.reply(200,{"csrf":csrf,"encrypted":bool(store.vault)})
                 if route == "/api/profiles": return self.reply(200,store.list())
                 if route == "/api/models":
                     return self.reply(200,[model_info(models,p.name) for p in sorted(models.iterdir()) if not p.is_symlink() and p.is_file() and p.suffix.lower() in (".gguf",".safetensors",".litertlm",".task")])
@@ -120,16 +126,59 @@ def create_server(data_dir, models, port=8765):
                         "license": (model.get("cardData") or {}).get("license", "unverified"),
                         "source": "https://huggingface.co/" + repo, "gated": model.get("gated", False),
                         "pipeline": model.get("pipeline_tag", "")})
+                if route in ("/api/worker/report","/api/worker/artifact"):
+                    if not re.fullmatch("[a-f0-9]{32}",d["job_id"]): raise ValueError("Invalid job ID")
+                    path="/jobs/"+d["job_id"]+("/report" if route.endswith("report") else "/artifact")
+                    if route.endswith("report"): return self.reply(200,request_json(d["url"],path,d["token"]))
+                    req=service_request(d["url"],path,d["token"])
+                    with urllib.request.build_opener(NoRedirect()).open(req,timeout=60) as response:
+                        length=int(response.headers.get("Content-Length","0"))
+                        if response.headers.get_content_type()!="application/zip" or not 0<length<=2_100_000_000:
+                            raise ValueError("Invalid candidate artifact response")
+                        self.send_response(200)
+                        self.send_header("Content-Type","application/zip")
+                        self.send_header("Content-Length",str(length))
+                        self.send_header("Content-Disposition","attachment; filename=forge-candidate.zip")
+                        self.send_header("Cache-Control","no-store")
+                        self.end_headers()
+                        remaining=length
+                        while remaining:
+                            chunk=response.read(min(65536,remaining))
+                            if not chunk: break
+                            self.wfile.write(chunk); remaining-=len(chunk)
+                        return
                 if route == "/api/worker/status":
                     if not re.fullmatch("[a-f0-9]{32}",d["job_id"]): raise ValueError("Invalid job ID")
                     return self.reply(200,request_json(d["url"],"/jobs/"+d["job_id"],d["token"]))
                 if route == "/api/worker/health": return self.reply(200,request_json(d["url"],"/health",d["token"]))
                 p = store.get(d["id"])
                 if route == "/api/dataset/export": return self.send(200,"application/x-ndjson",dataset(p,d["split"]).encode(),"dataset-"+d["split"]+".jsonl")
-                if route == "/api/job": return self.reply(200,job(p))
+                if route == "/api/job": return self.reply(200,job(p,d.get("settings")))
+                if route == "/api/revisions": return self.reply(200,store.revisions(p["id"]))
+                if route == "/api/revisions/create":
+                    return self.reply(201,store.create_revision(p["id"],d["label"],d.get("note",""),d.get("report")))
+                if route == "/api/revisions/restore":
+                    return self.reply(200,store.restore_revision(p["id"],d["version"],d.get("approved")))
+                if route == "/api/benchmark":
+                    if d.get("approved") is not True: raise ValueError("Confirm evaluation execution")
+                    examples=[e for e in p["examples"] if e["split"]=="eval"]
+                    limit=d.get("limit",3)
+                    if type(limit) is not int or not 1<=limit<=5 or not examples: raise ValueError("Select 1–5 held-out examples")
+                    rows=[]
+                    for e in examples[:limit]:
+                        context=prompt_context(p,e["prompt"])
+                        row={"prompt":e["prompt"],"expected":e["answer"]}
+                        for kind in ("baseline","candidate"):
+                            endpoint=d[kind]
+                            started=time.monotonic()
+                            result=request_json(endpoint["url"],"/v1/chat/completions",data={"model":endpoint["model"],"messages":[{"role":"system","content":context["context"]},{"role":"user","content":context["question"]}],"stream":False,"max_tokens":800},local_only=True)
+                            text=result["choices"][0]["message"]["content"]
+                            row[kind]={"text":text,"latency_ms":round((time.monotonic()-started)*1000),"exact_match":text.strip().casefold()==e["answer"].strip().casefold()}
+                        rows.append(row)
+                    return self.reply(200,{"rows":rows,"note":"Exact match is a narrow mechanical metric; inspect responses manually."})
                 if route == "/api/worker/submit":
                     if d.get("approved") is not True: raise ValueError("Explicit data-transfer approval required")
-                    return self.reply(201,request_json(d["url"],"/jobs",d["token"],job(p)))
+                    return self.reply(201,request_json(d["url"],"/jobs",d["token"],job(p,d.get("settings"))))
                 if route == "/api/context": return self.reply(200,prompt_context(p,d["question"]))
                 if route == "/api/chat":
                     context = prompt_context(p,d["question"])
@@ -154,8 +203,9 @@ def main():
     parser.add_argument("--data",default=".forge-data")
     parser.add_argument("--models",default="models")
     parser.add_argument("--port",type=int,default=8765)
+    parser.add_argument("--encrypted",action="store_true",help="Prompt for local vault passphrase")
     args = parser.parse_args()
-    server = create_server(args.data,args.models,args.port)
+    server = create_server(args.data,args.models,args.port,getpass.getpass("Forge vault passphrase: ") if args.encrypted else None)
     print(f"Aster Forge: http://127.0.0.1:{server.server_port}",flush=True)
     server.serve_forever()
 if __name__=="__main__": main()

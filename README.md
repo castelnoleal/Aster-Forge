@@ -4,13 +4,15 @@ A private, local-first model customization workspace by CastelMei. This standalo
 
 ## Quick start (no dependencies or GPU required)
 
-Python 3.10+:
+Python 3.11+:
 
 ```sh
 python -m forge.server
 ```
 
 Open **http://127.0.0.1:8765**. Create a private AI, save its identity, add knowledge, teach examples and export a training job. The UI is responsive, but the loopback server runs on the computer on which you started it. It is not a publicly hosted service or an Android APK.
+
+Optional encrypted workspace: install `requirements-vault.txt` and run `python -m forge.server --data .forge-data-encrypted --encrypted`. Enter a strong passphrase each time; do not forget it. See [Model Evolution](docs/evolution.md).
 
 The local profile database is stored in `.forge-data/forge.sqlite`. To discover exported models, place your own .gguf, .safetensors, .litertlm or .task files in `models/` and refresh the model library. Forge reports file type, size and GGUF magic; it does not reconstruct a trainable checkpoint from a quantized file. Large file downloads can consume significant browser memory. Use direct filesystem copy for multi-gigabyte files.
 
@@ -28,9 +30,14 @@ The local profile database is stored in `.forge-data/forge.sqlite`. To discover 
 
 Read [GPU training and Aster interoperability](docs/training.md). The training backend is an experimental text causal-model trainer. Individual Gemma/Qwen checkpoints and quantization support must be validated on the target GPU. Never treat a model's validation loss as proof of overall quality.
 
+## Model Evolution v0.2
+
+Guided bounded hyperparameters, explicit worker approval, live progress, candidate adapter package, held-out side-by-side local comparison, immutable profile snapshots, explicit restore and optional encrypted profile records. GPU training and CPU merge remain hardware-dependent; see [Model Evolution](docs/evolution.md).
+
 ## Development checks
 
 ```sh
+python -m pip install -r requirements-vault.txt
 python -m unittest discover -s tests -v
 python -m compileall -q forge
 node --check web/app.js
